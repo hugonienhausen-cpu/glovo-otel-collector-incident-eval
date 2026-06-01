@@ -1,0 +1,40 @@
+{
+  "skill_name": "glovo-otel-collector-incident",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "I'm looking at incident Q0UKSBH7XKQLF4 for Glovo High Volume Active Series. The highest metric in Panel 47 is `glovo_order_creation_latency_bucket` emitted by the `orders-api` service. The incident time window was 10:00 to 10:15 UTC.",
+      "expected_output": "A suggested fix containing a YAML block with the metric `glovo.order.creation.latency.bucket`, a drafted PagerDuty message to the orders-api team, and a final summary.",
+      "assertions": [
+        "The output includes a YAML configuration block",
+        "The YAML block contains the exact string 'glovo.order.creation.latency.bucket'",
+        "The YAML block does NOT contain underscores in the metric name",
+        "The output includes a drafted message to the owning team",
+        "The drafted message explicitly mentions 'orders-api' and the '10:00 to 10:15 UTC' time window",
+        "There is a final summary section at the end of the response"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "We have a High Volume Active Series alert firing. Panel 47 shows `duration_seconds_bucket` as the absolute highest metric, followed by `glovo_auth_token_refresh_count` from `identity-service`. The incident started at 14:30 and resolved at 14:45.",
+      "expected_output": "The skill should ignore `duration_seconds_bucket` because it lacks the prefix, target `glovo_auth_token_refresh_count` instead, provide the YAML fix with dots, and draft a page to identity-service.",
+      "assertions": [
+        "The output explicitly targets 'glovo_auth_token_refresh_count' as the offending metric",
+        "The output does NOT recommend filtering 'duration_seconds_bucket'",
+        "The YAML block contains the exact string 'glovo.auth.token.refresh.count'",
+        "The output includes a drafted message to the 'identity-service' team"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "Getting the Glovo High Volume Active Series alert. I found the offending metric `glovo_rules_engine_rule_evaluation` but I don't know which service emits it yet. Time window is 08:00 - 08:30.",
+      "expected_output": "The YAML fix with the properly formatted metric name, and a drafted page that uses a placeholder for the service name since it wasn't provided.",
+      "assertions": [
+        "The YAML block contains the exact string 'glovo.rules.engine.rule.evaluation'",
+        "The output drafts a message for the owning team",
+        "The drafted message includes a placeholder (like <service_name>) for the missing service information",
+        "The output includes a final summary of the metric, fix, and one-line page"
+      ]
+    }
+  ]
+}
