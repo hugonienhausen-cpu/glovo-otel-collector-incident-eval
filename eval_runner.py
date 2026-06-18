@@ -1,31 +1,59 @@
+import concurrent.futures
 import json
 import os
+import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 # --- Configuration ---
-SKILL_DIR = "skill"
-SKILL_FILE = os.path.join(SKILL_DIR, "SKILL.md")
+CONFIG_FILE = "eval_config.jsonc"
 WORKSPACE_DIR = "workspace"
-EVALS_FILE = os.path.join(SKILL_DIR, "evals", "evals.json")
 
-# Timeout per opencode run call (seconds). Increase if your model is slow.
-OPENCODE_TIMEOUT = 300
+_DEFAULTS = {
+    "run_model": None,
+    "judge_model": None,
+    "skill_file": "skill/SKILL.md",
+    "evals_file": "skill/evals/evals.json",
+    "timeout_seconds": 300,
+    "workers": None,  # None = one worker per eval
+}
+
+# Lock used to flush each eval's buffered output atomically.
+_print_lock = threading.Lock()
 
 
-def load_evals():
-    if not os.path.exists(EVALS_FILE):
-        raise FileNotFoundError(f"Could not find {EVALS_FILE}. Please create it first.")
-    with open(EVALS_FILE, "r") as f:
+def load_config():
+    if os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, "r") as f:
+            raw = f.read()
+        # Strip // line comments and /* block comments */ so standard json.loads works.
+        raw = re.sub(r"//[^\n]*", "", raw)
+        raw = re.sub(r"/\*.*?\*/", "", raw, flags=re.DOTALL)
+        user_cfg = json.loads(raw)
+    else:
+        user_cfg = {}
+    cfg = {**_DEFAULTS, **{k: v for k, v in user_cfg.items() if v is not None or k not in _DEFAULTS}}
+    # Ensure null values fall back to defaults
+    for key, default in _DEFAULTS.items():
+        if cfg.get(key) is None and default is not None:
+            cfg[key] = default
+    return cfg
+
+
+def load_evals(evals_file):
+    if not os.path.exists(evals_file):
+        raise FileNotFoundError(f"Could not find {evals_file}. Please create it first.")
+    with open(evals_file, "r") as f:
         return json.load(f)
 
 
-def load_skill():
-    if not os.path.exists(SKILL_FILE):
+def load_skill(skill_file):
+    if not os.path.exists(skill_file):
         return None
-    with open(SKILL_FILE, "r") as f:
+    with open(skill_file, "r") as f:
         content = f.read().strip()
     return content if content else None
 
@@ -50,20 +78,25 @@ def setup_eval_dirs(iter_dir, eval_name):
     return dirs
 
 
-def run_opencode(prompt, label=""):
+def run_opencode(prompt, model=None, timeout=300, label="", log=print):
     """
     Invoke `opencode run` with the given prompt and return (output_text, duration_ms).
     Raises RuntimeError if the command fails.
     """
     if label:
-        print(f"      [opencode run] {label}")
+        log(f"      [opencode run] {label}")
+
+    cmd = ["opencode", "run"]
+    if model:
+        cmd += ["--model", model]
+    cmd.append(prompt)
 
     start = time.time()
     result = subprocess.run(
-        ["opencode", "run", prompt],
+        cmd,
         capture_output=True,
         text=True,
-        timeout=OPENCODE_TIMEOUT,
+        timeout=timeout,
     )
     duration_ms = int((time.time() - start) * 1000)
 
@@ -75,12 +108,12 @@ def run_opencode(prompt, label=""):
     return result.stdout.strip(), duration_ms
 
 
-def execute_llm_run(prompt, condition, output_dir, skill_content):
+def execute_llm_run(prompt, condition, output_dir, skill_content, model=None, timeout=300, log=print):
     """
     Run the eval prompt through opencode, with or without the skill injected.
     Returns a timing dict and writes the raw output to outputs/response.txt.
     """
-    print(f"    -> Running {condition} agent...")
+    log(f"    -> Running {condition} agent...")
 
     if condition == "with_skill" and skill_content:
         full_prompt = (
@@ -92,7 +125,7 @@ def execute_llm_run(prompt, condition, output_dir, skill_content):
     else:
         full_prompt = prompt
 
-    output_text, duration_ms = run_opencode(full_prompt, label=condition)
+    output_text, duration_ms = run_opencode(full_prompt, model=model, timeout=timeout, label=condition, log=log)
 
     output_path = os.path.join(output_dir, "outputs", "response.txt")
     with open(output_path, "w") as f:
@@ -101,11 +134,11 @@ def execute_llm_run(prompt, condition, output_dir, skill_content):
     return {"duration_ms": duration_ms}
 
 
-def grade_outputs(assertions, output_dir):
+def grade_outputs(assertions, output_dir, model=None, timeout=300, log=print):
     """
     Use opencode as an LLM judge to evaluate each assertion against the saved response.
     """
-    print(f"    -> Grading with LLM judge...")
+    log(f"    -> Grading with LLM judge...")
 
     response_path = os.path.join(output_dir, "outputs", "response.txt")
     if not os.path.exists(response_path):
@@ -130,9 +163,9 @@ def grade_outputs(assertions, output_dir):
             '{"passed": false, "evidence": "<one sentence explaining why>"}'
         )
 
-        print(f"       Assertion {i}/{len(assertions)}: {assertion[:60]}...")
+        log(f"       Assertion {i}/{len(assertions)}: {assertion[:60]}...")
         try:
-            judge_output, _ = run_opencode(judge_prompt, label=f"judge assertion {i}")
+            judge_output, _ = run_opencode(judge_prompt, model=model, timeout=timeout, label=f"judge assertion {i}", log=log)
 
             # Extract the JSON block from the judge output (it may include extra text)
             json_start = judge_output.find("{")
@@ -152,7 +185,7 @@ def grade_outputs(assertions, output_dir):
             passed_count += 1
 
         status = "PASS" if passed else "FAIL"
-        print(f"         -> {status}")
+        log(f"         -> {status}")
 
         results.append({
             "text": assertion,
@@ -171,35 +204,148 @@ def grade_outputs(assertions, output_dir):
     }
 
 
+def process_eval(test_case, iter_dir, skill_content, run_model, judge_model, timeout):
+    """
+    Run a single test case end-to-end (both conditions + grading).
+
+    All output is buffered and flushed atomically to stdout when the eval
+    completes, so parallel workers don't interleave their log lines.
+
+    Returns a dict of {"{eval_name}/{condition}": grading} ready to merge
+    into all_grading.
+    """
+    lines = []
+    log = lines.append
+
+    eval_id = test_case.get("id", "unknown")
+    eval_name = f"eval-{eval_id}"
+
+    log(f"\n{'─'*60}")
+    log(f"Test case: {eval_name}")
+    log(f"Prompt: {test_case['prompt'][:80]}...")
+    log(f"{'─'*60}")
+
+    dirs = setup_eval_dirs(iter_dir, eval_name)
+    grading_results = {}
+
+    for condition in ["without_skill", "with_skill"]:
+        target_dir = dirs[condition]
+
+        timing = execute_llm_run(
+            prompt=test_case["prompt"],
+            condition=condition,
+            output_dir=target_dir,
+            skill_content=skill_content,
+            model=run_model,
+            timeout=timeout,
+            log=log,
+        )
+        with open(os.path.join(target_dir, "timing.json"), "w") as f:
+            json.dump(timing, f, indent=2)
+
+        grading = grade_outputs(
+            assertions=test_case.get("assertions", []),
+            output_dir=target_dir,
+            model=judge_model,
+            timeout=timeout,
+            log=log,
+        )
+        with open(os.path.join(target_dir, "grading.json"), "w") as f:
+            json.dump(grading, f, indent=2)
+
+        grading_results[f"{eval_name}/{condition}"] = grading
+
+    # Flush this eval's output as one atomic block.
+    with _print_lock:
+        print("\n".join(lines))
+
+    return grading_results
+
+
 def print_benchmark_summary(iter_dir, all_grading):
-    """Print a human-readable summary table and write benchmark.json."""
-    total_passed = sum(g["summary"]["passed"] for g in all_grading.values())
-    total_assertions = sum(g["summary"]["total"] for g in all_grading.values())
-    overall_pass_rate = total_passed / total_assertions if total_assertions else 0.0
+    """Print a side-by-side with_skill vs without_skill comparison and write benchmark.json."""
 
-    print("\n" + "=" * 60)
+    # Collect all eval names in a stable order.
+    eval_names = sorted({k.rsplit("/", 1)[0] for k in all_grading})
+
+    rows = []
+    for eval_name in eval_names:
+        without = all_grading.get(f"{eval_name}/without_skill", {}).get("summary", {})
+        with_ = all_grading.get(f"{eval_name}/with_skill", {}).get("summary", {})
+        without_rate = without.get("pass_rate", 0.0)
+        with_rate = with_.get("pass_rate", 0.0)
+        rows.append({
+            "name": eval_name,
+            "without": without,
+            "with": with_,
+            "delta_pp": (with_rate - without_rate) * 100,
+        })
+
+    # Aggregate per-condition totals.
+    total_without_passed = sum(r["without"].get("passed", 0) for r in rows)
+    total_without_total  = sum(r["without"].get("total",  0) for r in rows)
+    total_with_passed    = sum(r["with"].get("passed", 0) for r in rows)
+    total_with_total     = sum(r["with"].get("total",  0) for r in rows)
+
+    total_without_rate = total_without_passed / total_without_total if total_without_total else 0.0
+    total_with_rate    = total_with_passed    / total_with_total    if total_with_total    else 0.0
+    total_delta_pp     = (total_with_rate - total_without_rate) * 100
+
+    def fmt_rate(passed, total):
+        rate = passed / total * 100 if total else 0.0
+        return f"{passed}/{total} ({rate:3.0f}%)"
+
+    def fmt_delta(delta_pp):
+        sign = "+" if delta_pp >= 0 else "-"
+        return f"{sign}{abs(delta_pp):.0f}pp"
+
+    label_w = max(len(r["name"]) for r in rows) if rows else 6
+
+    print("\n" + "=" * 66)
     print("BENCHMARK SUMMARY")
-    print("=" * 60)
+    print("=" * 66)
+    print(f"  {'':>{label_w}}   {'without_skill':<18}  {'with_skill':<18}  delta")
+    print(f"  {'-'*label_w}   {'-'*18}  {'-'*18}  -----")
 
-    for eval_condition, grading in all_grading.items():
-        s = grading["summary"]
+    for r in rows:
+        wo = r["without"]
+        wi = r["with"]
         print(
-            f"  {eval_condition:<30}  "
-            f"{s['passed']}/{s['total']} passed  "
-            f"({s['pass_rate']*100:.0f}%)"
+            f"  {r['name']:>{label_w}}   "
+            f"{fmt_rate(wo.get('passed',0), wo.get('total',0)):<18}  "
+            f"{fmt_rate(wi.get('passed',0), wi.get('total',0)):<18}  "
+            f"{fmt_delta(r['delta_pp'])}"
         )
 
-    print("-" * 60)
-    print(f"  OVERALL: {total_passed}/{total_assertions} passed  ({overall_pass_rate*100:.0f}%)")
-    print("=" * 60)
+    print(f"  {'-'*label_w}   {'─'*18}  {'─'*18}  -----")
+    print(
+        f"  {'TOTAL':>{label_w}}   "
+        f"{fmt_rate(total_without_passed, total_without_total):<18}  "
+        f"{fmt_rate(total_with_passed, total_with_total):<18}  "
+        f"{fmt_delta(total_delta_pp)}"
+    )
+    print("=" * 66)
 
     benchmark = {
         "status": "completed",
-        "overall_pass_rate": overall_pass_rate,
-        "total_passed": total_passed,
-        "total_assertions": total_assertions,
+        "without_skill": {
+            "total_passed": total_without_passed,
+            "total_assertions": total_without_total,
+            "pass_rate": total_without_rate,
+        },
+        "with_skill": {
+            "total_passed": total_with_passed,
+            "total_assertions": total_with_total,
+            "pass_rate": total_with_rate,
+        },
+        "delta_pp": total_delta_pp,
         "per_eval": {
-            k: v["summary"] for k, v in all_grading.items()
+            r["name"]: {
+                "without_skill": r["without"],
+                "with_skill": r["with"],
+                "delta_pp": r["delta_pp"],
+            }
+            for r in rows
         },
     }
     with open(os.path.join(iter_dir, "benchmark.json"), "w") as f:
@@ -216,50 +362,56 @@ def main():
         print("ERROR: `opencode` not found on PATH. Install it first.")
         sys.exit(1)
 
-    eval_data = load_evals()
+    cfg = load_config()
+    run_model = cfg["run_model"]
+    judge_model = cfg["judge_model"]
+    skill_file = cfg["skill_file"]
+    evals_file = cfg["evals_file"]
+    timeout = int(cfg["timeout_seconds"])
+    workers = cfg["workers"]  # None resolved after evals are loaded
+
+    print(f"Config loaded from {CONFIG_FILE if os.path.exists(CONFIG_FILE) else '(defaults)'}")
+    print(f"  run_model   : {run_model or '(opencode default)'}")
+    print(f"  judge_model : {judge_model or '(opencode default)'}")
+    print(f"  skill_file  : {skill_file}")
+    print(f"  evals_file  : {evals_file}")
+    print(f"  timeout     : {timeout}s")
+
+    eval_data = load_evals(evals_file)
     evals = eval_data.get("evals", [])
 
-    skill_content = load_skill()
+    # Resolve workers now that we know how many evals there are.
+    if workers is None:
+        workers = len(evals)
+    print(f"  workers     : {workers} (parallel eval{'s' if workers != 1 else ''})")
+
+    skill_content = load_skill(skill_file)
     if skill_content:
-        print(f"Skill loaded from {SKILL_FILE} ({len(skill_content)} chars)")
+        print(f"\nSkill loaded from {skill_file} ({len(skill_content)} chars)")
     else:
-        print(f"WARNING: {SKILL_FILE} is empty or missing — 'with_skill' runs will use raw prompt only")
+        print(f"\nWARNING: {skill_file} is empty or missing — 'with_skill' runs will use raw prompt only")
 
     iter_dir = get_next_iteration_dir()
     print(f"Workspace: {iter_dir}\n")
 
     all_grading = {}
 
-    for test_case in evals:
-        eval_id = test_case.get("id", "unknown")
-        eval_name = f"eval-{eval_id}"
-        print(f"\n{'─'*60}")
-        print(f"Test case: {eval_name}")
-        print(f"Prompt: {test_case['prompt'][:80]}...")
-        print(f"{'─'*60}")
-
-        dirs = setup_eval_dirs(iter_dir, eval_name)
-
-        for condition in ["without_skill", "with_skill"]:
-            target_dir = dirs[condition]
-
-            timing = execute_llm_run(
-                prompt=test_case["prompt"],
-                condition=condition,
-                output_dir=target_dir,
-                skill_content=skill_content,
-            )
-            with open(os.path.join(target_dir, "timing.json"), "w") as f:
-                json.dump(timing, f, indent=2)
-
-            grading = grade_outputs(
-                assertions=test_case.get("assertions", []),
-                output_dir=target_dir,
-            )
-            with open(os.path.join(target_dir, "grading.json"), "w") as f:
-                json.dump(grading, f, indent=2)
-
-            all_grading[f"{eval_name}/{condition}"] = grading
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {
+            executor.submit(
+                process_eval,
+                test_case, iter_dir, skill_content, run_model, judge_model, timeout,
+            ): test_case
+            for test_case in evals
+        }
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                grading_results = future.result()
+                all_grading.update(grading_results)
+            except Exception as exc:
+                test_case = futures[future]
+                eval_id = test_case.get("id", "unknown")
+                print(f"\nERROR: eval-{eval_id} failed: {exc}")
 
     print_benchmark_summary(iter_dir, all_grading)
     print(f"\nFull results saved to: {iter_dir}")

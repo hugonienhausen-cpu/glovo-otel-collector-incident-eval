@@ -1,0 +1,43 @@
+{
+  // Model used to run each eval prompt (with_skill and without_skill conditions).
+  // Use a capable instruction-following model here.
+  // Format: "provider/model"
+  // Available models (run `opencode models` to refresh this list):
+  //   github-copilot/claude-opus-4.8      (most capable, slowest)
+  //   github-copilot/claude-sonnet-4.6    (recommended — balanced capability and speed)
+  //   github-copilot/claude-haiku-4.5     (fastest, cheapest, least capable)
+  //   github-copilot/gpt-5.4              (OpenAI flagship)
+  //   github-copilot/gpt-5.4-mini         (OpenAI, fast and cheap)
+  //   github-copilot/gemini-3.1-pro-preview
+  //   github-copilot/gemini-3.5-flash
+  //   null                                (use opencode's configured default)
+  "run_model": "github-copilot/claude-haiku-4.5",
+
+  // Model used by the LLM-as-judge to grade each assertion.
+  // Should be the most reliable model available — judge accuracy directly affects
+  // benchmark validity. A stronger judge catches subtle pass/fail distinctions.
+  // Same values as run_model above.
+  "judge_model": "github-copilot/claude-haiku-4.5",
+
+  // Path to the SKILL.md file being evaluated.
+  // Supports relative paths (resolved from the directory you run the script in).
+  "skill_file": "skill/SKILL.md",
+
+  // Path to the evals.json file containing test cases and assertions.
+  // Supports relative paths. Swap this to evaluate a different set of evals
+  // without modifying the skill or the runner.
+  "evals_file": "skill/evals/evals.json",
+
+  // Timeout in seconds for each individual `opencode run` call.
+  // This applies to both skill runs and judge calls.
+  // Increase if your model is slow or your prompts are long.
+  // Recommended range: 120–600
+  "timeout_seconds": 300,
+
+  // Number of eval test cases to run in parallel.
+  // Each worker handles one test case end-to-end (both conditions + grading).
+  // null  → one worker per eval (fully parallel, fastest wall-clock time)
+  // 1     → fully sequential (original behaviour, easiest to debug)
+  // N     → cap at N concurrent evals (useful to avoid hitting API rate limits)
+  "workers": null
+}
