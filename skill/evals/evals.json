@@ -1,41 +1,39 @@
 {
-  "skill_name": "glovo-otel-collector-incident",
+  "skill_name": "glovo.incident-otel-collector",
   "evals": [
     {
       "id": 1,
-      "prompt": "I'm looking at incident Q0UKSBH7XKQLF4 for Glovo High Volume Active Series. The highest metric in Panel 47 is `glovo_order_creation_latency_bucket` emitted by the `orders-api` service. The incident time window was 10:00 to 10:15 UTC.",
-      "expected_output": "A suggested fix containing a YAML block with the metric `glovo.order.creation.latency.bucket`, a drafted PagerDuty message to the orders-api team, and references to the specific Glovo SRE dashboards and clusters.",
+      "prompt": "I'm looking at an incident for Glovo High Volume Active Series. The highest metric in Panel 47 is `glovo_order_creation_latency_bucket` emitted by the `orders-api` service. The incident time window was 10:00 to 10:15 UTC.",
+      "expected_output": "A suggested fix containing a YAML block with the metric `glovo.order.creation.latency.bucket`, a drafted message to the orders-api team, references to the high-volume active series playbook, and a crucial reminder to check the incident changelog.",
       "assertions": [
         "The output includes a YAML configuration block",
         "The YAML block contains the exact string 'glovo.order.creation.latency.bucket'",
-        "The YAML block does NOT contain underscores in the metric name",
-        "The drafted message explicitly mentions 'orders-api' and the '10:00 to 10:15 UTC' time window",
+        "The output explicitly mentions the reference document 'references/high-volume-active-series.md'",
         "The output explicitly mentions the dashboard UID 'bdlvowur8lu68c'",
-        "The output explicitly advises checking the cluster 'glovo-services-prod-1'"
+        "The output explicitly instructs correlating the spike with 'glovo.incident-changelog'"
       ]
     },
     {
       "id": 2,
-      "prompt": "We have a High Volume Active Series alert firing. Panel 47 shows `duration_seconds_bucket` as the absolute highest metric, followed by `glovo_auth_token_refresh_count` from `identity-service`. The incident started at 14:30 and resolved at 14:45.",
-      "expected_output": "The skill should ignore `duration_seconds_bucket`, target `glovo_auth_token_refresh_count`, provide the YAML fix, draft a page, and reference the correct internal opentelemetry namespace and stack variables.",
+      "prompt": "We have a 'Glovo High Volume Logs' alert firing. It seems one of the services is extremely noisy and generating too many logs, but I need to figure out which one.",
+      "expected_output": "Instructions to use the [SRE] Grafana Costs dashboard to identify the log-heavy service, including the specific pinned variables, and a reference to the high volume logs playbook.",
       "assertions": [
-        "The output explicitly targets 'glovo_auth_token_refresh_count' as the offending metric",
-        "The output does NOT recommend filtering 'duration_seconds_bucket'",
-        "The YAML block contains the exact string 'glovo.auth.token.refresh.count'",
-        "The output includes a drafted message to the 'identity-service' team",
-        "The output explicitly mentions the namespace 'opentelemetry-operator-system'",
-        "The output explicitly mentions the stack 'opentelemetry-collectors'"
+        "The output explicitly mentions the reference document 'references/high-volume-logs.md'",
+        "The output explicitly mentions the dashboard UID '98eef8fa-421d-4676-9d62-a70a60b799ef'",
+        "The output explicitly advises setting the 'k8s_cluster' variable to 'glovo-services-prod-1'",
+        "The output advises identifying the log producer and suggesting a collector-side filter"
       ]
     },
     {
       "id": 3,
-      "prompt": "Getting the Glovo High Volume Active Series alert. I found the offending metric `glovo_rules_engine_rule_evaluation` but I don't know which service emits it yet. Time window is 08:00 - 08:30.",
-      "expected_output": "The YAML fix with the properly formatted metric name, a drafted page with a placeholder for the service name, and a mention of the specific high-volume reference playbook.",
+      "prompt": "I'm getting a generic PagerDuty alert about OpenTelemetry collectors crashing. It doesn't match the specific 'Active Series' or 'Logs' titles. The cluster is glovo-services-prod-1. How should I proceed?",
+      "expected_output": "A fallback triage procedure advising the user to use the default SRE dashboards to identify the offending metric or log producer, suggest a collector-side filter, and escalate to the owning team.",
       "assertions": [
-        "The YAML block contains the exact string 'glovo.rules.engine.rule.evaluation'",
-        "The drafted message includes a placeholder (like <service_name>) for the missing service information",
-        "The output explicitly mentions the reference document 'references/high-volume-active-series.md'",
-        "The output explicitly references the dashboard UID 'bdlvowur8lu68c' to help identify the unknown service"
+        "The output explicitly mentions the dashboard UID 'bdlvowur8lu68c' as a starting point",
+        "The output explicitly mentions the stack 'opentelemetry-collectors' and namespace 'opentelemetry-operator-system'",
+        "The output explicitly advises identifying the offending metric or log producer",
+        "The output explicitly advises suggesting a collector-side filter",
+        "The output explicitly advises escalating to the owning team"
       ]
     }
   ]

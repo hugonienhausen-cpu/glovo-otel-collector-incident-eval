@@ -2,8 +2,11 @@ import concurrent.futures
 import json
 import os
 import re
+import shutil
+import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -17,8 +20,10 @@ _DEFAULTS = {
     "judge_model": None,
     "skill_file": "skill/SKILL.md",
     "evals_file": "skill/evals/evals.json",
+    "context_file": None,
     "timeout_seconds": 300,
-    "workers": None,  # None = one worker per eval
+    "workers": None,    # None = one worker per eval
+    "iterations": 1,
 }
 
 # Lock used to flush each eval's buffered output atomically.
@@ -58,11 +63,19 @@ def load_skill(skill_file):
     return content if content else None
 
 
-def get_next_iteration_dir():
+def get_next_run_dir():
     Path(WORKSPACE_DIR).mkdir(parents=True, exist_ok=True)
-    existing_iters = [d for d in os.listdir(WORKSPACE_DIR) if d.startswith("iteration-")]
+    existing_runs = [d for d in os.listdir(WORKSPACE_DIR) if d.startswith("run-")]
+    next_num = len(existing_runs) + 1
+    run_dir = os.path.join(WORKSPACE_DIR, f"run-{next_num}")
+    os.makedirs(run_dir, exist_ok=True)
+    return run_dir
+
+
+def get_next_iteration_dir(run_dir):
+    existing_iters = [d for d in os.listdir(run_dir) if d.startswith("iteration-")]
     next_num = len(existing_iters) + 1
-    iter_dir = os.path.join(WORKSPACE_DIR, f"iteration-{next_num}")
+    iter_dir = os.path.join(run_dir, f"iteration-{next_num}")
     os.makedirs(iter_dir, exist_ok=True)
     return iter_dir
 
@@ -82,6 +95,11 @@ def run_opencode(prompt, model=None, timeout=300, label="", log=print):
     """
     Invoke `opencode run` with the given prompt and return (output_text, duration_ms).
     Raises RuntimeError if the command fails.
+
+    Each call runs from a fresh, empty temp directory so the agent cannot
+    browse the eval workspace (skill files, evals.json, etc.).  This is the
+    only way to get a clean without_skill baseline and to prevent parallel
+    workers from sharing session state through the project directory.
     """
     if label:
         log(f"      [opencode run] {label}")
@@ -91,14 +109,19 @@ def run_opencode(prompt, model=None, timeout=300, label="", log=print):
         cmd += ["--model", model]
     cmd.append(prompt)
 
-    start = time.time()
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
-    duration_ms = int((time.time() - start) * 1000)
+    tmp = tempfile.mkdtemp()
+    try:
+        start = time.time()
+        result = subprocess.run(
+            cmd,
+            cwd=tmp,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        duration_ms = int((time.time() - start) * 1000)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
     if result.returncode != 0:
         raise RuntimeError(
@@ -108,22 +131,32 @@ def run_opencode(prompt, model=None, timeout=300, label="", log=print):
     return result.stdout.strip(), duration_ms
 
 
-def execute_llm_run(prompt, condition, output_dir, skill_content, model=None, timeout=300, log=print):
+def execute_llm_run(prompt, condition, output_dir, skill_content, context_content=None,
+                    model=None, timeout=300, log=print):
     """
     Run the eval prompt through opencode, with or without the skill injected.
     Returns a timing dict and writes the raw output to outputs/response.txt.
+
+    Both conditions receive context_content (role + simulation rules) so the
+    model can produce a complete response without blocking on missing tools.
+    Only with_skill additionally receives the skill documentation.
     """
     log(f"    -> Running {condition} agent...")
 
+    # Build the base prompt: substitute {eval_prompt} in CONTEXT.md, or
+    # fall back to the raw prompt when no context is configured.
+    if context_content:
+        base = context_content.replace("{eval_prompt}", prompt)
+    else:
+        base = prompt
+
     if condition == "with_skill" and skill_content:
         full_prompt = (
-            "You are an expert incident responder. "
-            "Use the following skill documentation to guide your response.\n\n"
-            f"--- SKILL START ---\n{skill_content}\n--- SKILL END ---\n\n"
-            f"Now answer the following:\n\n{prompt}"
+            f"{base}\n\n"
+            f"--- SKILL START ---\n{skill_content}\n--- SKILL END ---"
         )
     else:
-        full_prompt = prompt
+        full_prompt = base
 
     output_text, duration_ms = run_opencode(full_prompt, model=model, timeout=timeout, label=condition, log=log)
 
@@ -204,7 +237,7 @@ def grade_outputs(assertions, output_dir, model=None, timeout=300, log=print):
     }
 
 
-def process_eval(test_case, iter_dir, skill_content, run_model, judge_model, timeout):
+def process_eval(test_case, iter_dir, skill_content, context_content, run_model, judge_model, timeout):
     """
     Run a single test case end-to-end (both conditions + grading).
 
@@ -236,6 +269,7 @@ def process_eval(test_case, iter_dir, skill_content, run_model, judge_model, tim
             condition=condition,
             output_dir=target_dir,
             skill_content=skill_content,
+            context_content=context_content,
             model=run_model,
             timeout=timeout,
             log=log,
@@ -262,10 +296,26 @@ def process_eval(test_case, iter_dir, skill_content, run_model, judge_model, tim
     return grading_results
 
 
-def print_benchmark_summary(iter_dir, all_grading):
-    """Print a side-by-side with_skill vs without_skill comparison and write benchmark.json."""
+def _stability_label(std_dev_pp: float) -> str:
+    """Classify result stability based on std dev of pass rates across iterations."""
+    if std_dev_pp <= 5:
+        return "stable"
+    elif std_dev_pp <= 15:
+        return "moderate"
+    return "unstable"
 
-    # Collect all eval names in a stable order.
+
+def _render_benchmark(all_grading, output_path, header="BENCHMARK SUMMARY", stability=None):
+    """
+    Render the side-by-side with_skill vs without_skill table, print it,
+    and save the benchmark JSON to output_path.
+
+    all_grading keys must be in the form "{eval_name}/{condition}".
+    stability: optional dict {eval_name: {"without_skill": pp, "with_skill": pp},
+                              "TOTAL":   {"without_skill": pp, "with_skill": pp}}.
+               When provided, ±Xpp std-dev is embedded inline in each rate cell
+               so you can see per-condition consistency across iterations.
+    """
     eval_names = sorted({k.rsplit("/", 1)[0] for k in all_grading})
 
     rows = []
@@ -281,7 +331,6 @@ def print_benchmark_summary(iter_dir, all_grading):
             "delta_pp": (with_rate - without_rate) * 100,
         })
 
-    # Aggregate per-condition totals.
     total_without_passed = sum(r["without"].get("passed", 0) for r in rows)
     total_without_total  = sum(r["without"].get("total",  0) for r in rows)
     total_with_passed    = sum(r["with"].get("passed", 0) for r in rows)
@@ -291,40 +340,61 @@ def print_benchmark_summary(iter_dir, all_grading):
     total_with_rate    = total_with_passed    / total_with_total    if total_with_total    else 0.0
     total_delta_pp     = (total_with_rate - total_without_rate) * 100
 
-    def fmt_rate(passed, total):
+    has_stability = stability is not None
+    col_w = 24 if has_stability else 18  # wider cells when ±Xpp is embedded
+    line_w = 2 + (max(len(r["name"]) for r in rows) if rows else 6) + 3 + col_w + 2 + col_w + 2 + 7
+    label_w = max(len(r["name"]) for r in rows) if rows else 6
+
+    def fmt_rate(passed, total, stab_pp=None):
         rate = passed / total * 100 if total else 0.0
+        if stab_pp is not None:
+            return f"{rate:.0f}% (SD: {stab_pp:.0f}pp) ({passed}/{total})"
         return f"{passed}/{total} ({rate:3.0f}%)"
 
     def fmt_delta(delta_pp):
         sign = "+" if delta_pp >= 0 else "-"
         return f"{sign}{abs(delta_pp):.0f}pp"
 
-    label_w = max(len(r["name"]) for r in rows) if rows else 6
+    def get_stab(name, condition):
+        if not has_stability:
+            return None
+        return stability.get(name, {}).get(condition)
 
-    print("\n" + "=" * 66)
-    print("BENCHMARK SUMMARY")
-    print("=" * 66)
-    print(f"  {'':>{label_w}}   {'without_skill':<18}  {'with_skill':<18}  delta")
-    print(f"  {'-'*label_w}   {'-'*18}  {'-'*18}  -----")
+    print("\n" + "=" * line_w)
+    print(header)
+    print("=" * line_w)
+    print(f"  {'':>{label_w}}   {'without_skill':<{col_w}}  {'with_skill':<{col_w}}  delta")
+    print(f"  {'-'*label_w}   {'-'*col_w}  {'-'*col_w}  -----")
 
     for r in rows:
         wo = r["without"]
         wi = r["with"]
         print(
             f"  {r['name']:>{label_w}}   "
-            f"{fmt_rate(wo.get('passed',0), wo.get('total',0)):<18}  "
-            f"{fmt_rate(wi.get('passed',0), wi.get('total',0)):<18}  "
+            f"{fmt_rate(wo.get('passed', 0), wo.get('total', 0), get_stab(r['name'], 'without_skill')):<{col_w}}  "
+            f"{fmt_rate(wi.get('passed', 0), wi.get('total', 0), get_stab(r['name'], 'with_skill')):<{col_w}}  "
             f"{fmt_delta(r['delta_pp'])}"
         )
 
-    print(f"  {'-'*label_w}   {'─'*18}  {'─'*18}  -----")
+    print(f"  {'-'*label_w}   {'─'*col_w}  {'─'*col_w}  -----")
     print(
         f"  {'TOTAL':>{label_w}}   "
-        f"{fmt_rate(total_without_passed, total_without_total):<18}  "
-        f"{fmt_rate(total_with_passed, total_with_total):<18}  "
+        f"{fmt_rate(total_without_passed, total_without_total, get_stab('TOTAL', 'without_skill')):<{col_w}}  "
+        f"{fmt_rate(total_with_passed, total_with_total, get_stab('TOTAL', 'with_skill')):<{col_w}}  "
         f"{fmt_delta(total_delta_pp)}"
     )
-    print("=" * 66)
+    print("=" * line_w)
+
+    if has_stability:
+        all_stds = [pp for n, d in stability.items() if n != "TOTAL" for pp in d.values()]
+        overall_pp = statistics.mean(all_stds) if all_stds else 0.0
+        label_str = _stability_label(overall_pp)
+        descriptions = {
+            "stable":   "results are consistent across iterations",
+            "moderate": "some variance across iterations",
+            "unstable": "high variance — treat results with caution",
+        }
+        print(f"  Stability: {label_str}  (avg SD: {overall_pp:.0f}pp — {descriptions[label_str]})")
 
     benchmark = {
         "status": "completed",
@@ -348,8 +418,175 @@ def print_benchmark_summary(iter_dir, all_grading):
             for r in rows
         },
     }
-    with open(os.path.join(iter_dir, "benchmark.json"), "w") as f:
+    if has_stability:
+        all_stds = [pp for n, d in stability.items() if n != "TOTAL" for pp in d.values()]
+        overall_pp = statistics.mean(all_stds) if all_stds else 0.0
+        benchmark["stability"] = {
+            "avg_std_dev_pp": round(overall_pp, 2),
+            "label": _stability_label(overall_pp),
+            "per_eval": {
+                n: {c: round(pp, 2) for c, pp in d.items()}
+                for n, d in stability.items() if n != "TOTAL"
+            },
+        }
+    with open(output_path, "w") as f:
         json.dump(benchmark, f, indent=2)
+
+
+def print_benchmark_summary(iter_dir, all_grading):
+    """Print the per-iteration summary and save benchmark.json inside iter_dir."""
+    _render_benchmark(all_grading, os.path.join(iter_dir, "benchmark.json"))
+
+
+def aggregate_benchmarks(run_dir, iter_dirs):
+    """
+    Read benchmark.json from each completed iteration, pool passed/total counts
+    across all iterations, and write an aggregate_benchmark.json to run_dir.
+
+    Pooling raw counts (not averaging rates) gives a statistically honest
+    aggregate: a 5/6 and a 6/6 become 11/12, not (83% + 100%) / 2.
+
+    Safeguard: an iteration that recorded fewer than 90% of the expected
+    assertion total (e.g. due to API timeouts dropping whole evals) is
+    excluded from the aggregate and reported as a warning.
+
+    Stability (SD) is the sample standard deviation of pass rates across
+    iterations per eval/condition, expressed in percentage points.
+    For the TOTAL row, it is the std dev of the overall pass rate
+    (all passed / all total) computed per iteration — not an average of
+    per-eval standard deviations.
+    """
+    # ── Step 1: load all iteration benchmarks ────────────────────────────────
+    loaded = []  # list of (iter_dir, benchmark_dict, assertion_total)
+    for iter_dir in iter_dirs:
+        path = os.path.join(iter_dir, "benchmark.json")
+        if not os.path.exists(path):
+            print(f"  WARNING: missing {path}, skipping from aggregate")
+            continue
+        with open(path) as f:
+            bm = json.load(f)
+        iter_assertion_total = sum(
+            conditions.get(condition, {}).get("total", 0)
+            for conditions in bm.get("per_eval", {}).values()
+            for condition in ("without_skill", "with_skill")
+        )
+        loaded.append((iter_dir, bm, iter_assertion_total))
+
+    if not loaded:
+        print("  ERROR: no valid iterations found to aggregate")
+        return
+
+    # ── Step 2: safeguard — skip iterations that dropped > 10% of assertions ─
+    expected_total = max(t for _, _, t in loaded)
+    threshold = expected_total * 0.9
+
+    valid = []
+    for iter_dir, bm, iter_total in loaded:
+        if expected_total > 0 and iter_total < threshold:
+            drop_pct = (1 - iter_total / expected_total) * 100
+            print(
+                f"  WARNING: skipping {os.path.basename(iter_dir)} — "
+                f"dropped {drop_pct:.0f}% of assertions "
+                f"({iter_total}/{expected_total} recorded, threshold 90%)"
+            )
+        else:
+            valid.append((iter_dir, bm))
+
+    if not valid:
+        print("  ERROR: all iterations were discarded — nothing to aggregate")
+        return
+
+    # ── Step 3: pool counts and collect per-iteration pass rates ─────────────
+    pooled: dict[str, dict] = {}
+    rates_by_key: dict[str, list] = {}          # per-eval/condition, for per-row SD
+    total_rates_by_condition: dict[str, list] = {  # for TOTAL row SD
+        "without_skill": [],
+        "with_skill":    [],
+    }
+
+    for _iter_dir, bm in valid:
+        iter_totals = {
+            "without_skill": {"passed": 0, "total": 0},
+            "with_skill":    {"passed": 0, "total": 0},
+        }
+        for eval_name, conditions in bm.get("per_eval", {}).items():
+            for condition in ("without_skill", "with_skill"):
+                key = f"{eval_name}/{condition}"
+                cond = conditions.get(condition, {})
+
+                # Pool counts.
+                if key not in pooled:
+                    pooled[key] = {"passed": 0, "total": 0}
+                pooled[key]["passed"] += cond.get("passed", 0)
+                pooled[key]["total"]  += cond.get("total",  0)
+
+                # Collect per-eval/condition pass rate for per-row SD.
+                rates_by_key.setdefault(key, []).append(cond.get("pass_rate", 0.0))
+
+                # Accumulate per-iteration condition totals for TOTAL row SD.
+                iter_totals[condition]["passed"] += cond.get("passed", 0)
+                iter_totals[condition]["total"]  += cond.get("total",  0)
+
+        # Record the overall pass rate for this iteration per condition.
+        for condition in ("without_skill", "with_skill"):
+            p = iter_totals[condition]["passed"]
+            t = iter_totals[condition]["total"]
+            total_rates_by_condition[condition].append(p / t if t else 0.0)
+
+    # ── Step 4: standard deviations ──────────────────────────────────────────
+    # Per-eval/condition SD.
+    std_devs_pp = {
+        key: (statistics.stdev(rates) * 100 if len(rates) >= 2 else 0.0)
+        for key, rates in rates_by_key.items()
+    }
+
+    eval_names = sorted({k.rsplit("/", 1)[0] for k in pooled})
+    stability: dict[str, dict] = {
+        eval_name: {
+            "without_skill": std_devs_pp.get(f"{eval_name}/without_skill", 0.0),
+            "with_skill":    std_devs_pp.get(f"{eval_name}/with_skill",    0.0),
+        }
+        for eval_name in eval_names
+    }
+
+    # TOTAL row SD: std dev of the overall pass rate across iterations.
+    # This is mathematically correct — we take the sequence of "total pass rate
+    # in iteration i" and measure how much it varies, rather than averaging
+    # per-eval SDs (which would not account for covariance between evals).
+    stability["TOTAL"] = {
+        "without_skill": (
+            statistics.stdev(total_rates_by_condition["without_skill"]) * 100
+            if len(total_rates_by_condition["without_skill"]) >= 2 else 0.0
+        ),
+        "with_skill": (
+            statistics.stdev(total_rates_by_condition["with_skill"]) * 100
+            if len(total_rates_by_condition["with_skill"]) >= 2 else 0.0
+        ),
+    }
+
+    # ── Step 5: build all_grading and render ──────────────────────────────────
+    all_grading = {}
+    for key, counts in pooled.items():
+        passed, total = counts["passed"], counts["total"]
+        all_grading[key] = {
+            "summary": {
+                "passed":    passed,
+                "failed":    total - passed,
+                "total":     total,
+                "pass_rate": passed / total if total else 0.0,
+            }
+        }
+
+    n_valid   = len(valid)
+    n_skipped = len(loaded) - n_valid
+    header = f"AGGREGATE BENCHMARK  ({n_valid} iteration{'s' if n_valid != 1 else ''}"
+    if n_skipped:
+        header += f", {n_skipped} skipped"
+    header += ")"
+
+    output_path = os.path.join(run_dir, "aggregate_benchmark.json")
+    _render_benchmark(all_grading, output_path, header=header, stability=stability)
+    print(f"Aggregate benchmark saved to: {output_path}")
 
 
 def main():
@@ -363,27 +600,30 @@ def main():
         sys.exit(1)
 
     cfg = load_config()
-    run_model = cfg["run_model"]
+    run_model   = cfg["run_model"]
     judge_model = cfg["judge_model"]
-    skill_file = cfg["skill_file"]
-    evals_file = cfg["evals_file"]
-    timeout = int(cfg["timeout_seconds"])
-    workers = cfg["workers"]  # None resolved after evals are loaded
+    skill_file  = cfg["skill_file"]
+    evals_file  = cfg["evals_file"]
+    context_file = cfg.get("context_file")
+    timeout     = int(cfg["timeout_seconds"])
+    workers     = cfg["workers"]
+    iterations  = int(cfg["iterations"])
 
     print(f"Config loaded from {CONFIG_FILE if os.path.exists(CONFIG_FILE) else '(defaults)'}")
     print(f"  run_model   : {run_model or '(opencode default)'}")
     print(f"  judge_model : {judge_model or '(opencode default)'}")
     print(f"  skill_file  : {skill_file}")
     print(f"  evals_file  : {evals_file}")
+    print(f"  context_file: {context_file or '(none)'}")
     print(f"  timeout     : {timeout}s")
+    print(f"  iterations  : {iterations}")
 
     eval_data = load_evals(evals_file)
     evals = eval_data.get("evals", [])
 
-    # Resolve workers now that we know how many evals there are.
     if workers is None:
         workers = len(evals)
-    print(f"  workers     : {workers} (parallel eval{'s' if workers != 1 else ''})")
+    print(f"  workers     : {workers} (parallel eval{'s' if workers != 1 else ''} per iteration)")
 
     skill_content = load_skill(skill_file)
     if skill_content:
@@ -391,30 +631,53 @@ def main():
     else:
         print(f"\nWARNING: {skill_file} is empty or missing — 'with_skill' runs will use raw prompt only")
 
-    iter_dir = get_next_iteration_dir()
-    print(f"Workspace: {iter_dir}\n")
+    context_content = load_skill(context_file) if context_file else None
+    if context_content:
+        if "{eval_prompt}" not in context_content:
+            print(f"WARNING: {context_file} has no {{eval_prompt}} placeholder — prompt will be appended")
+        print(f"Context loaded from {context_file} ({len(context_content)} chars)")
+    elif context_file:
+        print(f"WARNING: {context_file} is empty or missing — running without context injection")
 
-    all_grading = {}
+    iter_dirs = []
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = {
-            executor.submit(
-                process_eval,
-                test_case, iter_dir, skill_content, run_model, judge_model, timeout,
-            ): test_case
-            for test_case in evals
-        }
-        for future in concurrent.futures.as_completed(futures):
-            try:
-                grading_results = future.result()
-                all_grading.update(grading_results)
-            except Exception as exc:
-                test_case = futures[future]
-                eval_id = test_case.get("id", "unknown")
-                print(f"\nERROR: eval-{eval_id} failed: {exc}")
+    run_dir = get_next_run_dir()
+    print(f"Run directory: {run_dir}\n")
 
-    print_benchmark_summary(iter_dir, all_grading)
-    print(f"\nFull results saved to: {iter_dir}")
+    for i in range(iterations):
+        print(f"\n{'━' * 66}")
+        print(f"ITERATION {i + 1} / {iterations}")
+        print(f"{'━' * 66}")
+
+        iter_dir = get_next_iteration_dir(run_dir)
+        iter_dirs.append(iter_dir)
+        print(f"Workspace: {iter_dir}\n")
+
+        all_grading = {}
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {
+                executor.submit(
+                    process_eval,
+                    test_case, iter_dir, skill_content, context_content, run_model, judge_model, timeout,
+                ): test_case
+                for test_case in evals
+            }
+            for future in concurrent.futures.as_completed(futures):
+                try:
+                    all_grading.update(future.result())
+                except Exception as exc:
+                    test_case = futures[future]
+                    eval_id = test_case.get("id", "unknown")
+                    print(f"\nERROR: eval-{eval_id} failed: {exc}")
+
+        print_benchmark_summary(iter_dir, all_grading)
+        print(f"Results saved to: {iter_dir}")
+
+    if iterations > 1:
+        aggregate_benchmarks(run_dir, iter_dirs)
+
+    print(f"\nAll results saved to: {run_dir}/")
 
 
 if __name__ == "__main__":

@@ -21,12 +21,22 @@
 
   // Path to the SKILL.md file being evaluated.
   // Supports relative paths (resolved from the directory you run the script in).
-  "skill_file": "skill/SKILL.md",
+  "skill_file": "skill/SKILL_BUSINESS.md",
 
   // Path to the evals.json file containing test cases and assertions.
   // Supports relative paths. Swap this to evaluate a different set of evals
   // without modifying the skill or the runner.
-  "evals_file": "skill/evals/evals.json",
+  "evals_file": "skill/evals/evals_business.json",
+
+  // Optional path to a CONTEXT.md file injected at the top of every prompt,
+  // for BOTH the with_skill and without_skill conditions.
+  // Use {eval_prompt} as a placeholder — it will be replaced with the actual
+  // eval prompt text at runtime.
+  // Purpose: give the model its role and simulation rules (e.g. "you are an
+  // on-call responder; simulate MCP calls instead of making real ones") so
+  // it does not block on missing tool access.
+  // null → no context injection; the raw prompt is sent as-is.
+  "context_file": "skill/evals/CONTEXT.md",
 
   // Timeout in seconds for each individual `opencode run` call.
   // This applies to both skill runs and judge calls.
@@ -39,5 +49,13 @@
   // null  → one worker per eval (fully parallel, fastest wall-clock time)
   // 1     → fully sequential (original behaviour, easiest to debug)
   // N     → cap at N concurrent evals (useful to avoid hitting API rate limits)
-  "workers": null
+  "workers": 3,
+
+  // Number of times to run the full eval suite sequentially.
+  // Each run produces an iteration-N/ folder with its own benchmark.json.
+  // When iterations > 1, an aggregate_benchmark.json is written to workspace/
+  // with pooled passed/total counts across all iterations, reducing the risk
+  // of a single hallucinated response skewing the results.
+  // Recommended: 3–5 for stable signal; 1 for quick smoke-tests.
+  "iterations": 3
 }

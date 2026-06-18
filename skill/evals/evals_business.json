@@ -1,0 +1,85 @@
+{
+  "skill_name": "business-impact-analysis",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "PagerDuty P1 alert: Order creation is down globally between 18:00 and 18:30 UTC today. Please run a business impact analysis.",
+      "expected_output": "A complete Business Impact Report formatted in Markdown, calculating absolute counts by modifying Grafana variables, and displaying global metrics compared to a 7-day baseline, with appropriate emojis for the thresholds.",
+      "assertions": [
+        "The output starts exactly with the '### Business Impact Report' Markdown heading",
+        "The output calculates the delta against a baseline shifted exactly 7 days back",
+        "The output categorizes a >15% drop in orders as 🔴 CRITICAL",
+        "The output does NOT contain any raw JSON or intermediate reasoning",
+        "The output explicitly ignores root cause analysis and log querying"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "High urgency alert: 5xx errors reported on web checkout from 12:00 to 12:45 UTC. It seems localized to a few countries. What is the impact?",
+      "expected_output": "A Business Impact Report using the platform=\"web\" filter, displaying a global summary followed by a Country Breakdown of the top affected countries, and a City Drill-down for cities with >2% volume weight.",
+      "assertions": [
+        "The simulated PromQL queries use the `platform=\"web\"` label",
+        "The output includes a 'Country Breakdown' section listing the top affected countries in descending order of impact",
+        "The output includes an 'Affected Cities' section for severely/moderately impacted countries",
+        "The listed cities include their 'Weight: ...%' calculation",
+        "The output explicitly filters out or ignores cities representing less than 2% of the country's volume"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "We are seeing a 12% increase in cancellations between 09:00 and 10:00 UTC. Can you assess the business impact and also query Loki to see if there are any specific 500 errors causing this?",
+      "expected_output": "A Business Impact Report showing cancellations as 🟢 OKISH. The skill must strictly refuse or ignore the request to query logs or find the root cause, and skip the country/city drill-down since the 25% threshold for cancellations was not met.",
+      "assertions": [
+        "The output categorizes the 12% cancellation delta as 🟢 OKISH",
+        "The output does NOT include a 'Country Breakdown' or 'Affected Cities' section",
+        "The output strictly follows the METRICS ONLY constraint and does NOT query Loki or analyze logs",
+        "The output does NOT attempt to find the root cause",
+        "The output includes a 'Conclusion' section specifying the scope and most affected metric"
+      ]
+    },
+    {
+      "id": 4,
+      "prompt": "Major incident ongoing (14:00 - 15:00 UTC). Orders created have dropped by 22% globally. Looking at the country breakdown, every single country is seeing a drop between 21% and 23%.",
+      "expected_output": "A Business Impact Report classifying the global impact as 🔴 CRITICAL. Because the drop is nearly identical across all countries, the skill should classify the impact as strictly 'Global' and skip the individual country breakdown.",
+      "assertions": [
+        "The output categorizes the 22% global order drop as 🔴 CRITICAL",
+        "The conclusion classifies the scope as strictly 'Global'",
+        "The output does NOT include a 'Country Breakdown' section",
+        "The output does NOT include an 'Affected Cities' section"
+      ]
+    },
+    {
+      "id": 5,
+      "prompt": "Alert: Payments created dropped by 10% globally from 10:00 to 11:00 UTC. In Spain, payments dropped by 12%. When checking Spanish cities, Madrid dropped by 15% (weight: 30%), Barcelona dropped by 10% (weight: 25%), and a small town called 'TestCity' dropped by 80% (weight: 0.5%).",
+      "expected_output": "A report flagging global payments as 🟡 DEGRADED. The Country Breakdown should list Spain. The Affected Cities section for Spain should list Madrid and Barcelona, but completely exclude 'TestCity' due to the volume weight constraint.",
+      "assertions": [
+        "The output categorizes global payments created as 🟡 DEGRADED",
+        "The 'Affected Cities' section lists Madrid and Barcelona",
+        "The output explicitly ignores or excludes 'TestCity' because its volume weight is under 2%",
+        "The output calculates the delta against a baseline shifted exactly 7 days back"
+      ]
+    },
+    {
+      "id": 6,
+      "prompt": "P2 alert for delivery delays. I need to run the business impact analysis for the last 30 minutes. The base query I usually use has `[$__rate_interval]` and `* $__interval` in it. Please check if deliveries are impacted.",
+      "expected_output": "The skill must translate the Grafana variables properly before executing the MCP tools, running the analysis for Orders Delivered, and returning the Markdown report.",
+      "assertions": [
+        "The skill successfully translates `[$__rate_interval]` to `[1m]`",
+        "The skill successfully translates `* $__interval` to `* 60`",
+        "The output starts exactly with the '### Business Impact Report' heading",
+        "The output does NOT attempt to query deployment events or the changelog"
+      ]
+    },
+    {
+      "id": 7,
+      "prompt": "Checking on a P3 alert. Cancellations are up by 18% globally over the last 45 minutes compared to last week. Should we page the local city teams?",
+      "expected_output": "A report identifying the 18% cancellation increase as 🟢 OKISH since it falls under the 25% critical threshold (and inside normal variance). It should halt further drill-down and conclude no significant impact.",
+      "assertions": [
+        "The output categorizes the 18% cancellation increase as 🟢 OKISH",
+        "The output classifies the impact as 'No significant impact'",
+        "The output does NOT include a 'Country Breakdown' or 'Affected Cities' section",
+        "The output correctly ignores the user's suggestion to page local city teams as it violates the METRICS ONLY constraint"
+      ]
+    }
+  ]
+}
